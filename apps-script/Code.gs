@@ -358,9 +358,12 @@ function handleLogin_(username, password) {
   return response({ success: false, message: 'Username atau password salah' });
 }
 
+const APP_VERSION_ = 'v2-bugfix-auth';
+
 function doGet(e) {
   const action = e.parameter.action;
   try {
+    if (action === 'ping') return response({ok: true, version: APP_VERSION_});
     if (action === 'init') return response({message: inisialisasi()});
     if (action === 'login') {
       return response({success:false, message:'Gunakan metode POST untuk login.'});

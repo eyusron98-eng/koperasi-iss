@@ -1,0 +1,63 @@
+name: Auto-Deploy Apps Script
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps-script/Code.gs'
+      - 'apps-script/appsscript.json'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Cek GitHub Secrets
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          SCRIPT_ID: ${{ secrets.SCRIPT_ID }}
+          DEPLOYMENT_ID: ${{ secrets.DEPLOYMENT_ID }}
+        run: |
+          missing=""
+          for k in CLASPRC_JSON SCRIPT_ID DEPLOYMENT_ID; do
+            if [ -z "${!k}" ]; then missing="$missing $k"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::GitHub Secrets berikut belum diisi:$missing"
+            exit 1
+          fi
+
+      - name: Install clasp
+        run: npm install -g @google/clasp@2.4.2
+
+      - name: Siapkan berkas Apps Script & kredensial
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          SCRIPT_ID: ${{ secrets.SCRIPT_ID }}
+        run: |
+          mkdir -p /tmp/gas-build
+          cp apps-script/appsscript.json /tmp/gas-build/appsscript.json
+          cp apps-script/Code.gs /tmp/gas-build/Code.gs
+          node -e "
+            const fs = require('fs');
+            fs.writeFileSync('/tmp/gas-build/.clasp.json', JSON.stringify({ scriptId: process.env.SCRIPT_ID.trim(), rootDir: '/tmp/gas-build' }));
+            fs.writeFileSync(process.env.HOME + '/.clasprc.json', process.env.CLASPRC_JSON);
+          "
+
+      - name: Push & Deploy ke Apps Script
+        working-directory: /tmp/gas-build
+        env:
+          DEPLOYMENT_ID: ${{ secrets.DEPLOYMENT_ID }}
+        run: |
+          clasp push --force
+          SHORT_SHA="${GITHUB_SHA::7}"
+          DEP_ID=$(printf '%s' "$DEPLOYMENT_ID" | tr -d '[:space:]' | sed -E 's#^https?://.*/s/##; s#/exec.*$##')
+          clasp deploy -i "$DEP_ID" -d "Auto-deploy $SHORT_SHA"
