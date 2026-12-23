@@ -39,15 +39,28 @@ h2{font-size:21px;font-weight:700;letter-spacing:-0.3px}
 </head>
 <body>
 <div id="root"><div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#999">Memuat...</div></div>
+<script src="./config.js" onerror="window.__KOPERASI_NO_CONFIG=true"></script>
 <script type="text/babel">
 const {useState,useMemo,useEffect,useCallback}=React;
-const API='https://script.google.com/macros/s/AKfycbzDvERzufLQJNeYreqZMZfEdGjBUxDw3avmYKvLOG8NJTJ5yF3Z67LVriqfyZUl4gOJ6w/exec';
-const DAPUR=[
-  {id:'mekarsari',nama:'Mekarsari',pic:'Anggi Lestari',hp:'081312007169',alamat:'SPPG Mekarsari, Bandung'},
-  {id:'cipeujeuh2',nama:'Cipeujeuh 2',pic:'Wanda Azira',hp:'083125895109',alamat:'SPPG Cipeujeuh 2, Bandung'},
-  {id:'sukamukti',nama:'Sukamukti',pic:'Della Maldini',hp:'0882000476152',alamat:'SPPG Sukamukti, Majalaya'},
-  {id:'cipaku2',nama:'Cipaku 2',pic:'Firly',hp:'085795333292',alamat:'SPPG Cipaku 2, Bandung'},
+const API_URL_KEY='koperasi_api_url';
+const _CFG=(typeof window!=='undefined'&&window.KOPERASI_CONFIG&&typeof window.KOPERASI_CONFIG==='object')?window.KOPERASI_CONFIG:{};
+function getApiUrl(){
+  const fromCfg=String(_CFG.API_URL||'').trim();
+  if(fromCfg)return fromCfg;
+  try{return String(localStorage.getItem(API_URL_KEY)||'').trim();}catch(e){return'';}
+}
+function saveLocalApiUrl(url){
+  try{const clean=String(url||'').trim();if(clean)localStorage.setItem(API_URL_KEY,clean);else localStorage.removeItem(API_URL_KEY);}catch(e){}
+}
+const WA_ADMIN=String(_CFG.WA_ADMIN||'').trim();
+const PENGIRIM_DEFAULT=String(_CFG.PENGIRIM_DEFAULT||'').trim();
+const DEFAULT_DAPUR=[
+  {id:'mekarsari',kode:'MKS',nama:'Mekarsari',pic:'',hp:'',alamat:'SPPG Bandung Pacet Mekarsari 1'},
+  {id:'cipeujeuh2',kode:'CPJ2',nama:'Cipeujeuh 2',pic:'',hp:'',alamat:'SPPG Bandung Pacet Cipeujeuh 2'},
+  {id:'sukamukti',kode:'WGS',nama:'Wangisagara',pic:'',hp:'',alamat:'SPPG Wangisagara'},
+  {id:'cipaku2',kode:'CPK2',nama:'Cipaku 2',pic:'',hp:'',alamat:'SPPG Bandung Paseh Cipaku 2'},
 ];
+const DAPUR=Array.isArray(_CFG.DAPUR)&&_CFG.DAPUR.length?_CFG.DAPUR:DEFAULT_DAPUR;
 
 // ===== UTILS =====
 function normDate(d){
@@ -95,20 +108,38 @@ function navItems(role){
 const _parseRes=async(res)=>{const t=(await res.text()).trim();if(t.charAt(0)==='<')throw new Error('HTML_RESPONSE');try{return JSON.parse(t);}catch(e){throw new Error('BAD_JSON');}};
 const _sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
 const _fetchT=async(url,opt={},ms=20000)=>{const c=new AbortController();const id=setTimeout(()=>c.abort(),ms);try{return await fetch(url,{...opt,signal:c.signal});}finally{clearTimeout(id);}};
-const SAFE_RETRY=['updateOrderStatus','updateHargaJual','updateOrderItems','submitForApproval','approveOrder','rejectOrder','updateTugasStatus','updateHargaBeli','updatePengiriman','saveTugasBeli','deleteOrder','deleteKerugian','deleteUser'];
+let _sessionToken='';
+let _onUnauthorized=null;
+function setSessionToken(t){_sessionToken=String(t||'');}
+function getSessionToken(){return _sessionToken;}
+function setUnauthorizedHandler(fn){_onUnauthorized=fn;}
+const SAFE_RETRY=['getAll','getLaporan','getUsers','getOrders','getTugasBeli','getPengiriman','getKerugian','updateOrderStatus','updateHargaJual','updateOrderItems','submitForApproval','approveOrder','rejectOrder','updateTugasStatus','updateHargaBeli','updatePengiriman','saveTugasBeli','deleteOrder','deleteKerugian','deleteUser'];
+async function _postJson(payload,timeouts){
+  const endpoint=getApiUrl();
+  if(!endpoint)throw new Error('NO_API_URL');
+  const tries=timeouts.length;
+  let last;
+  for(let i=0;i<tries;i++){
+    try{
+      const r=await _parseRes(await _fetchT(endpoint,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload)},timeouts[i]));
+      if(r&&r.unauthorized&&_onUnauthorized&&payload.action!=='login'&&payload.action!=='logout'){_onUnauthorized(r.error||'Sesi berakhir. Silakan masuk ulang.');}
+      return r;
+    }catch(e){last=e;if(i<tries-1)await _sleep(700*(i+1));}
+  }
+  throw last;
+}
 const api={
-  get:async(a,p={})=>{const T=[35000,50000,60000];let last;for(let i=0;i<3;i++){try{return await _parseRes(await _fetchT(API+'?'+new URLSearchParams({action:a,...p}),{},T[i]));}catch(e){last=e;if(i<2)await _sleep(600);}}throw last;},
+  // Login selalu lewat POST body, tidak pernah lewat URL
+  login:async(username,password)=>_postJson({action:'login',username,password},[30000]),
+  // Semua baca data lewat POST body dengan token sesi (tidak pernah lewat URL)
+  read:async(action,params={})=>_postJson({action,...params,token:_sessionToken},[35000,50000,60000]),
   post:async(b)=>{
-    const tries=SAFE_RETRY.indexOf(b.action)>=0?3:1;   // aksi pembuat data baru tidak diulang
-    let last;
-    for(let i=0;i<tries;i++){
-      try{return await _parseRes(await _fetchT(API,{method:'POST',body:JSON.stringify(b)},30000));}
-      catch(e){last=e;if(i<tries-1)await _sleep(900*(i+1));}
-    }
-    throw last;
+    const body={...b,token:_sessionToken};
+    const timeouts=SAFE_RETRY.indexOf(b.action)>=0?[30000,40000,50000]:[30000];
+    return _postJson(body,timeouts);
   }
 };
-const errMsg=(e)=>{if(!e)return'Gagal memuat data';if(e.name==='AbortError')return'Server Google lama merespons. Tekan Refresh — pemuatan kedua biasanya jauh lebih cepat.';if(e.message==='HTML_RESPONSE'||e.message==='BAD_JSON')return'Server Google sedang sibuk. Tekan Refresh untuk mencoba lagi.';return e.message||'Gagal memuat data';};
+const errMsg=(e)=>{if(!e)return'Gagal memuat data';if(e.message==='NO_API_URL')return'Alamat server belum diatur. Buka Pengaturan Server di halaman masuk atau siapkan config.js.';if(e.name==='AbortError')return'Server Google lama merespons. Tekan Refresh — pemuatan kedua biasanya jauh lebih cepat.';if(e.message==='HTML_RESPONSE'||e.message==='BAD_JSON')return'Server Google sedang sibuk. Tekan Refresh untuk mencoba lagi.';return e.message||'Gagal memuat data';};
 
 // ===== STYLES =====
 const S_card={background:'var(--card)',border:'1px solid var(--border)',borderRadius:'var(--radius)',padding:'18px',boxShadow:'var(--shadow)'};
@@ -167,9 +198,29 @@ function TabBar({tabs,active,onChange}){
 }
 
 // ===== LOGIN =====
-function Login({onLogin}){
-  const[u,setU]=useState('');const[p,setP]=useState('');const[err,setErr]=useState('');const[ld,setLd]=useState(false);const[sp,setSp]=useState(false);
-  const go=async()=>{if(!u||!p){setErr('Isi username dan password');return;}setLd(true);setErr('');try{const r=await api.get('login',{username:u,password:p});if(r.success)onLogin(r.user);else setErr(r.message||'Salah');}catch(e){setErr('Tidak bisa terhubung.');}setLd(false);};
+function Login({onLogin,notice}){
+  const[u,setU]=useState('');const[p,setP]=useState('');const[err,setErr]=useState(notice||'');const[ld,setLd]=useState(false);const[sp,setSp]=useState(false);
+  const[apiInput,setApiInput]=useState(()=>getApiUrl());
+  const[showCfg,setShowCfg]=useState(()=>!getApiUrl());
+  const hasFileCfg=Boolean(String(_CFG.API_URL||'').trim());
+  const simpanServer=()=>{
+    const v=apiInput.trim();
+    if(v&&!/^https:\/\//i.test(v)){setErr('Alamat server harus diawali https://');return;}
+    saveLocalApiUrl(v);
+    setErr('');
+    if(v)setShowCfg(false);
+  };
+  const go=async()=>{
+    if(!getApiUrl()){setShowCfg(true);setErr('Atur alamat server terlebih dahulu.');return;}
+    if(!u||!p){setErr('Isi username dan password');return;}
+    setLd(true);setErr('');
+    try{
+      const r=await api.login(u.trim(),p);
+      if(r&&r.success&&r.token&&r.user)onLogin({token:r.token,user:r.user});
+      else setErr((r&&(r.message||r.error))||'Username atau kata sandi salah.');
+    }catch(e){setErr(errMsg(e));}
+    setLd(false);
+  };
   return(
     <div style={{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',background:'linear-gradient(135deg,#e9f8f1 0%,#eef2ff 55%,#f3f0ff 100%)',padding:'16px'}}>
       <div style={{...S_card,width:'100%',maxWidth:'380px',padding:'34px',borderRadius:'24px',boxShadow:'0 12px 40px rgba(60,72,120,0.12)'}} className="fade-in">
@@ -178,10 +229,18 @@ function Login({onLogin}){
           <div style={{fontSize:'11px',color:'var(--muted)',letterSpacing:'1.5px',textTransform:'uppercase'}}>Koperasi Insan Sinergi Sejahtera</div>
           <div style={{fontSize:'20px',fontWeight:700,marginTop:'4px'}}>Sistem Bahan Dapur</div>
         </div>
+        {showCfg&&!hasFileCfg&&(
+          <div style={{marginBottom:'16px',padding:'12px',background:'var(--blue-bg)',borderRadius:'12px'}}>
+            <label style={{fontSize:'12px',color:'var(--blue)',display:'block',marginBottom:'6px',fontWeight:600}}>Alamat Server Backend (disimpan di perangkat ini)</label>
+            <input value={apiInput} onChange={e=>setApiInput(e.target.value)} placeholder="https://..." style={{width:'100%',boxSizing:'border-box',marginBottom:'8px',fontSize:'13px'}}/>
+            <button onClick={simpanServer} style={{...btn('pri',true),padding:'8px 12px',fontSize:'12px'}}>Simpan Alamat Server</button>
+          </div>
+        )}
         <div style={{marginBottom:'16px'}}><label style={{fontSize:'12px',color:'var(--muted)',display:'block',marginBottom:'6px',fontWeight:600}}>Username</label><input value={u} onChange={e=>setU(e.target.value)} placeholder="Username" style={{width:'100%',boxSizing:'border-box'}}/></div>
         <div style={{marginBottom:'20px'}}><label style={{fontSize:'12px',color:'var(--muted)',display:'block',marginBottom:'6px',fontWeight:600}}>Password</label><div style={{position:'relative'}}><input type={sp?'text':'password'} value={p} onChange={e=>setP(e.target.value)} onKeyDown={e=>e.key==='Enter'&&go()} placeholder="Password" style={{width:'100%',boxSizing:'border-box',paddingRight:'44px'}}/><button onClick={()=>setSp(x=>!x)} style={{position:'absolute',right:'12px',top:'50%',transform:'translateY(-50%)',background:'none',border:'none',cursor:'pointer',fontSize:'16px'}}>{sp?'🙈':'👁️'}</button></div></div>
         {err && <div style={{fontSize:'13px',color:'var(--red)',padding:'10px 14px',background:'var(--red-bg)',borderRadius:'10px',marginBottom:'16px'}}>{err}</div>}
         <button onClick={go} disabled={ld} style={{...btn('suc',true),padding:'14px',fontSize:'15px',opacity:ld?0.7:1}}>{ld?'Masuk...':'Masuk'}</button>
+        {!hasFileCfg&&<div style={{textAlign:'center',marginTop:'14px'}}><button onClick={()=>setShowCfg(x=>!x)} style={{background:'none',border:'none',color:'var(--muted)',fontSize:'12px',cursor:'pointer',textDecoration:'underline'}}>{showCfg?'Tutup Pengaturan Server':'Pengaturan Server'}</button></div>}
       </div>
     </div>
   );
@@ -659,7 +718,7 @@ function generateSuratJalanPDF(o,d){
       <div>Nama&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;: <strong>${d.pic||'-'}</strong> &nbsp;&nbsp; ${d.hp||''}</div>
       <div>Alamat&nbsp;&nbsp;: ${d.alamat||'-'}</div>
       <div>Tanggal&nbsp;: ${normDate(o.tanggal_kirim)}</div>
-      <div style="margin-top:8px">Nama Pengirim : Kosim</div>
+      <div style="margin-top:8px">Nama Pengirim : ${PENGIRIM_DEFAULT||'-'}</div>
     </div>
     <table>
       <thead><tr><th style="width:30px">No</th><th>Barang</th><th style="width:60px">Qty</th><th style="width:50px">Satuan</th><th style="width:80px">Ceklis jika sesuai</th><th style="width:80px">Keterangan</th></tr></thead>
@@ -669,7 +728,7 @@ function generateSuratJalanPDF(o,d){
       <h3>NOTES:</h3>
       <div>Mohon di cek bersama antara pengirim dan penerima bahan baku</div>
       <div>Jika ada bahan yang tidak sesuai kuantitas dan kualitas mohon segera hubungi admin</div>
-      <div>WA Admin 085351075661</div>
+      ${WA_ADMIN?`<div>WA Admin ${WA_ADMIN}</div>`:''}
     </div>
     <div class="sig">
       <div><div>Hormat kami</div><div class="line">Koperasi Insan Sinergi Sejahtera</div></div>
@@ -726,7 +785,7 @@ function SuratJalan({orders,pengiriman}){
   const filtered=orders.filter(o=>normDate(o.tanggal_kirim)===selD);
   const avail=useMemo(()=>{const ds=new Set();orders.forEach(o=>{const d=normDate(o.tanggal_kirim);if(d)ds.add(d);});return[...ds].sort().reverse();},[orders]);
   const downloadPDF=(o,d)=>generateSuratJalanPDF(o,d);
-  if(print&&sel){const o=orders.find(x=>x.id===sel);const d=DAPUR.find(x=>x.id===o?.dapur_id);return(<div style={{padding:'16px',maxWidth:'800px',margin:'0 auto'}} className="fade-in"><div style={{display:'flex',gap:'8px',marginBottom:'16px',flexWrap:'wrap'}}><button onClick={()=>setPrint(false)} style={btn()}>← Kembali</button><button onClick={()=>window.print()} style={btn()}>🖨️ Cetak</button><button onClick={()=>downloadPDF(o,d)} style={btn('pri')}>📄 Download PDF</button></div><div style={{...S_card,padding:'28px',fontFamily:'Arial,sans-serif',fontSize:'13px',lineHeight:1.6}}><div style={{display:'flex',justifyContent:'space-between',borderBottom:'2px solid var(--text)',paddingBottom:'14px',marginBottom:'18px',flexWrap:'wrap',gap:'10px'}}><div style={{display:'flex',alignItems:'center',gap:'12px'}}><div style={{width:'50px',height:'50px',borderRadius:'50%',border:'2px solid #333',display:'flex',alignItems:'center',justifyContent:'center',fontSize:'7px',fontWeight:'bold',textAlign:'center',lineHeight:1.3,flexShrink:0}}>KOPERASI<br/>INDONESIA</div><div><div style={{fontWeight:'bold',fontSize:'14px'}}>KOPERASI KONSUMEN INSAN SINERGI SEJAHTERA</div><div style={{fontSize:'11px',color:'#555'}}>Nomor AHU-0000368.AH.01.29 Tahun 2025</div><div style={{fontSize:'11px',color:'#555'}}>Kp. Tenjonagara, Mekarjaya, Pacet, Kab. Bandung</div></div></div></div><div style={{textAlign:'center',fontWeight:'bold',fontSize:'14px',letterSpacing:'2px',marginBottom:'20px'}}>SURAT JALAN PENGIRIMAN BAHAN</div><div style={{marginBottom:'16px'}}><div>Nama: <strong>{d?.pic}</strong> · {d?.hp}</div><div>Alamat: {d?.alamat}</div><div>Tanggal: {normDate(o?.tanggal_kirim)}</div><div>Pengirim: Kosim</div></div><table style={{width:'100%',borderCollapse:'collapse',fontSize:'12px',marginBottom:'16px'}}><thead><tr style={{background:'#f5f5f5'}}>{['No','Barang','Qty','Satuan','Ceklis','Ket'].map((h,i)=><th key={i} style={{border:'1px solid #ccc',padding:'8px',textAlign:'center'}}>{h}</th>)}</tr></thead><tbody>{o?.items?.map((it,i)=><tr key={i}><td style={{border:'1px solid #ccc',padding:'8px',textAlign:'center'}}>{i+1}</td><td style={{border:'1px solid #ccc',padding:'8px'}}>{it.nama||it.nama_bahan}</td><td style={{border:'1px solid #ccc',padding:'8px',textAlign:'right'}}>{it.qty}</td><td style={{border:'1px solid #ccc',padding:'8px',textAlign:'center'}}>{it.satuan}</td><td style={{border:'1px solid #ccc',padding:'8px',width:'80px'}}></td><td style={{border:'1px solid #ccc',padding:'8px',width:'80px'}}></td></tr>)}</tbody></table><div style={{fontSize:'12px'}}>Hubungi admin: WA 085351075661</div></div></div>);}
+  if(print&&sel){const o=orders.find(x=>x.id===sel);const d=DAPUR.find(x=>x.id===o?.dapur_id);return(<div style={{padding:'16px',maxWidth:'800px',margin:'0 auto'}} className="fade-in"><div style={{display:'flex',gap:'8px',marginBottom:'16px',flexWrap:'wrap'}}><button onClick={()=>setPrint(false)} style={btn()}>← Kembali</button><button onClick={()=>window.print()} style={btn()}>🖨️ Cetak</button><button onClick={()=>downloadPDF(o,d)} style={btn('pri')}>📄 Download PDF</button></div><div style={{...S_card,padding:'28px',fontFamily:'Arial,sans-serif',fontSize:'13px',lineHeight:1.6}}><div style={{display:'flex',justifyContent:'space-between',borderBottom:'2px solid var(--text)',paddingBottom:'14px',marginBottom:'18px',flexWrap:'wrap',gap:'10px'}}><div style={{display:'flex',alignItems:'center',gap:'12px'}}><div style={{width:'50px',height:'50px',borderRadius:'50%',border:'2px solid #333',display:'flex',alignItems:'center',justifyContent:'center',fontSize:'7px',fontWeight:'bold',textAlign:'center',lineHeight:1.3,flexShrink:0}}>KOPERASI<br/>INDONESIA</div><div><div style={{fontWeight:'bold',fontSize:'14px'}}>KOPERASI KONSUMEN INSAN SINERGI SEJAHTERA</div><div style={{fontSize:'11px',color:'#555'}}>Nomor AHU-0000368.AH.01.29 Tahun 2025</div><div style={{fontSize:'11px',color:'#555'}}>Kp. Tenjonagara, Mekarjaya, Pacet, Kab. Bandung</div></div></div></div><div style={{textAlign:'center',fontWeight:'bold',fontSize:'14px',letterSpacing:'2px',marginBottom:'20px'}}>SURAT JALAN PENGIRIMAN BAHAN</div><div style={{marginBottom:'16px'}}><div>Nama: <strong>{d?.pic||'-'}</strong>{d?.hp?` · ${d.hp}`:''}</div><div>Alamat: {d?.alamat||'-'}</div><div>Tanggal: {normDate(o?.tanggal_kirim)}</div><div>Pengirim: {PENGIRIM_DEFAULT||'-'}</div></div><table style={{width:'100%',borderCollapse:'collapse',fontSize:'12px',marginBottom:'16px'}}><thead><tr style={{background:'#f5f5f5'}}>{['No','Barang','Qty','Satuan','Ceklis','Ket'].map((h,i)=><th key={i} style={{border:'1px solid #ccc',padding:'8px',textAlign:'center'}}>{h}</th>)}</tr></thead><tbody>{o?.items?.map((it,i)=><tr key={i}><td style={{border:'1px solid #ccc',padding:'8px',textAlign:'center'}}>{i+1}</td><td style={{border:'1px solid #ccc',padding:'8px'}}>{it.nama||it.nama_bahan}</td><td style={{border:'1px solid #ccc',padding:'8px',textAlign:'right'}}>{it.qty}</td><td style={{border:'1px solid #ccc',padding:'8px',textAlign:'center'}}>{it.satuan}</td><td style={{border:'1px solid #ccc',padding:'8px',width:'80px'}}></td><td style={{border:'1px solid #ccc',padding:'8px',width:'80px'}}></td></tr>)}</tbody></table>{WA_ADMIN&&<div style={{fontSize:'12px'}}>Hubungi admin: WA {WA_ADMIN}</div>}</div></div>);}
   return(
     <div style={{padding:'16px',maxWidth:'680px',margin:'0 auto'}} className="fade-in"><h2 style={{marginBottom:'12px'}}>Surat Jalan</h2>
       <DateNav value={selD} onChange={setSelD} label="Kirim:"/>
@@ -742,7 +801,7 @@ function Laporan({orders,kerugian,onKerugianAdded,onKerugianDeleted,userRole}){
   const today=todayStr();const[df,setDf]=useState(()=>rangeBulan(0)[0]);const[dt,setDt]=useState(today);const[tab,setTab]=useState('grafik');
   const[lap,setLap]=useState(null);const[lapLoad,setLapLoad]=useState(false);const[lapErr,setLapErr]=useState('');
   useEffect(()=>{if(!df||!dt||df>dt)return;let off=false;setLapLoad(true);setLapErr('');setLap(null);
-    api.get('getLaporan',{dari:df,sampai:dt}).then(r=>{if(off)return;if(r&&Array.isArray(r.orders)&&Array.isArray(r.kerugian))setLap(r);else setLapErr(r&&r.error?r.error:'Format data laporan tidak dikenali');}).catch(e=>{if(!off)setLapErr(errMsg(e));}).then(()=>{if(!off)setLapLoad(false);});
+    api.read('getLaporan',{dari:df,sampai:dt}).then(r=>{if(off)return;if(r&&Array.isArray(r.orders)&&Array.isArray(r.kerugian))setLap(r);else setLapErr(r&&r.error?r.error:'Format data laporan tidak dikenali');}).catch(e=>{if(!off)setLapErr(errMsg(e));}).then(()=>{if(!off)setLapLoad(false);});
     return()=>{off=true;};},[df,dt]);
   const src=lap||(df>=cutoffStr()?{orders,kerugian}:{orders:[],kerugian:[]});
   const[showKF,setShowKF]=useState(false);const[kForm,setKForm]=useState({tanggal:today,nama_bahan:'',biaya:'',keterangan:''});const[kSav,setKSav]=useState(false);
@@ -817,14 +876,17 @@ function Pengeluaran({kerugian,onKerugianAdded,onKerugianDeleted}){
 }
 
 // ===== KELOLA AKUN =====
-function KelolaAkun({allUsers,onUsersChanged}){
-  const roles=['operator','staf_beli','staf_kirim'];const users=(allUsers||[]).filter(u=>roles.includes(u.role));
-  const[sf,setSf]=useState(false);const[sv,setSv]=useState(false);const[spm,setSpm]=useState({});const[dc,setDc]=useState(null);const[dl,setDl]=useState(false);
+function KelolaAkun({allUsers,onUsersChanged,userRole}){
+  const manageableRoles=userRole==='admin'?['operator','staf_beli','staf_kirim','ceo','sekretaris']:['staf_beli','staf_kirim'];
+  const users=(allUsers||[]).filter(u=>manageableRoles.includes(u.role));
+  const[sf,setSf]=useState(false);const[sv,setSv]=useState(false);const[dc,setDc]=useState(null);const[dl,setDl]=useState(false);
   const[form,setForm]=useState({name:'',username:'',password:'',role:'staf_beli'});const[fe,setFe]=useState('');const[sp,setSp2]=useState(false);
-  const rl={operator:'Operator',staf_beli:'Staf Beli',staf_kirim:'Staf Kirim'};const rbg={operator:'var(--blue-bg)',staf_beli:'var(--green-bg)',staf_kirim:'var(--yellow-bg)'};const rc={operator:'var(--blue)',staf_beli:'var(--green-dk)',staf_kirim:'var(--yellow)'};
-  const val=()=>{if(!form.name.trim())return'Nama wajib';if(!form.username.trim())return'Username wajib';if(form.password.length<4)return'Password min 4';if((allUsers||[]).find(u=>u.username===form.username))return'Username sudah ada';return'';};
-  const save=async()=>{const e=val();if(e){setFe(e);return;}setSv(true);setFe('');try{const nu={id:'u-'+Date.now(),...form};const r=await api.post({action:'addUser',user:nu});if(r.success){onUsersChanged(p=>[...p,nu]);setForm({name:'',username:'',password:'',role:'staf_beli'});setSf(false);}else setFe(r.error||'Gagal');}catch(e2){setFe('Koneksi');}setSv(false);};
-  const del=async(uid)=>{setDl(true);try{const r=await api.post({action:'deleteUser',userId:uid});if(r.success){onUsersChanged(p=>p.filter(u=>u.id!==uid));setDc(null);}}catch(e){alert(errMsg(e));}setDl(false);};
+  const rl={operator:'Operator',staf_beli:'Staf Beli',staf_kirim:'Staf Kirim',ceo:'CEO',sekretaris:'Sekretaris'};
+  const rbg={operator:'var(--blue-bg)',staf_beli:'var(--green-bg)',staf_kirim:'var(--yellow-bg)',ceo:'var(--purple-bg)',sekretaris:'var(--purple-bg)'};
+  const rc={operator:'var(--blue)',staf_beli:'var(--green-dk)',staf_kirim:'var(--yellow)',ceo:'var(--purple)',sekretaris:'var(--purple)'};
+  const val=()=>{if(!form.name.trim())return'Nama wajib';if(!form.username.trim())return'Username wajib';if(form.password.length<6)return'Password minimal 6 karakter';if((allUsers||[]).find(u=>String(u.username).toLowerCase()===form.username.toLowerCase()))return'Username sudah ada';return'';};
+  const save=async()=>{const e=val();if(e){setFe(e);return;}setSv(true);setFe('');try{const nu={id:'u-'+Date.now(),...form};const r=await api.post({action:'addUser',user:nu});if(r&&r.success){const publik=r.user||{id:nu.id,name:nu.name,username:nu.username,role:nu.role};onUsersChanged(p=>[...p,publik]);setForm({name:'',username:'',password:'',role:'staf_beli'});setSf(false);}else setFe((r&&r.error)||'Gagal');}catch(e2){setFe(errMsg(e2));}setSv(false);};
+  const del=async(uid)=>{setDl(true);try{const r=await api.post({action:'deleteUser',userId:uid});if(r&&r.success){onUsersChanged(p=>p.filter(u=>u.id!==uid));setDc(null);}else alert((r&&r.error)||'Gagal menghapus akun');}catch(e){alert(errMsg(e));}setDl(false);};
   const du=users.find(u=>u.id===dc);
   return(
     <div style={{padding:'16px',maxWidth:'700px',margin:'0 auto'}} className="fade-in">
@@ -835,8 +897,8 @@ function KelolaAkun({allUsers,onUsersChanged}){
         <div className="grid-1-mobile" style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'12px',marginBottom:'14px'}}>
           <div><label style={{fontSize:'12px',color:'var(--muted)',display:'block',marginBottom:'6px',fontWeight:600}}>Nama *</label><input value={form.name} onChange={e=>setForm(p=>({...p,name:e.target.value}))} style={{width:'100%',boxSizing:'border-box'}}/></div>
           <div><label style={{fontSize:'12px',color:'var(--muted)',display:'block',marginBottom:'6px',fontWeight:600}}>Username *</label><input value={form.username} onChange={e=>setForm(p=>({...p,username:e.target.value.toLowerCase().replace(/\s/g,'')}))} style={{width:'100%',boxSizing:'border-box'}}/></div>
-          <div><label style={{fontSize:'12px',color:'var(--muted)',display:'block',marginBottom:'6px',fontWeight:600}}>Password *</label><div style={{position:'relative'}}><input type={sp?'text':'password'} value={form.password} onChange={e=>setForm(p=>({...p,password:e.target.value}))} style={{width:'100%',boxSizing:'border-box',paddingRight:'40px'}}/><button onClick={()=>setSp2(x=>!x)} style={{position:'absolute',right:'12px',top:'50%',transform:'translateY(-50%)',background:'none',border:'none',cursor:'pointer',fontSize:'16px'}}>{sp?'🙈':'👁️'}</button></div></div>
-          <div><label style={{fontSize:'12px',color:'var(--muted)',display:'block',marginBottom:'6px',fontWeight:600}}>Role *</label><select value={form.role} onChange={e=>setForm(p=>({...p,role:e.target.value}))} style={{width:'100%',boxSizing:'border-box'}}><option value="operator">Operator</option><option value="staf_beli">Staf Pembelian</option><option value="staf_kirim">Staf Pengiriman</option></select></div>
+          <div><label style={{fontSize:'12px',color:'var(--muted)',display:'block',marginBottom:'6px',fontWeight:600}}>Password (min 6) *</label><div style={{position:'relative'}}><input type={sp?'text':'password'} value={form.password} onChange={e=>setForm(p=>({...p,password:e.target.value}))} style={{width:'100%',boxSizing:'border-box',paddingRight:'40px'}}/><button onClick={()=>setSp2(x=>!x)} style={{position:'absolute',right:'12px',top:'50%',transform:'translateY(-50%)',background:'none',border:'none',cursor:'pointer',fontSize:'16px'}}>{sp?'🙈':'👁️'}</button></div></div>
+          <div><label style={{fontSize:'12px',color:'var(--muted)',display:'block',marginBottom:'6px',fontWeight:600}}>Role *</label><select value={form.role} onChange={e=>setForm(p=>({...p,role:e.target.value}))} style={{width:'100%',boxSizing:'border-box'}}>{manageableRoles.map(rk=><option key={rk} value={rk}>{rl[rk]||rk}</option>)}</select></div>
         </div>
         {fe&&<div style={{fontSize:'13px',color:'var(--red)',padding:'10px 14px',background:'var(--red-bg)',borderRadius:'10px',marginBottom:'12px'}}>{fe}</div>}
         <div style={{display:'flex',gap:'10px'}}><button onClick={()=>setSf(false)} style={{...btn(),flex:1}}>Batal</button><button onClick={save} disabled={sv} style={{...btn('suc'),flex:2,opacity:sv?0.6:1}}>{sv?'...':'✓ Simpan'}</button></div>
@@ -844,7 +906,7 @@ function KelolaAkun({allUsers,onUsersChanged}){
       <div style={S_card}><div style={{fontSize:'15px',fontWeight:700,marginBottom:'14px'}}>Daftar Akun ({users.length})</div>
         {!users.length?<div style={{padding:'3rem',textAlign:'center',color:'var(--muted)'}}>Belum ada akun staf.</div>:
         <div style={{display:'flex',flexDirection:'column',gap:'8px'}}>{users.map(u=><div key={u.id} style={{display:'flex',alignItems:'center',gap:'12px',padding:'12px',background:'var(--bg)',borderRadius:'10px',flexWrap:'wrap'}}>
-          <div style={{flex:1,minWidth:'120px'}}><div style={{fontWeight:700}}>{u.name}</div><div style={{fontSize:'12px',color:'var(--muted)',fontFamily:'monospace',marginTop:'2px'}}>{u.username} · <span style={{cursor:'pointer'}} onClick={()=>setSpm(p=>({...p,[u.id]:!p[u.id]}))}>{spm[u.id]?u.password:'••••'}</span></div></div>
+          <div style={{flex:1,minWidth:'120px'}}><div style={{fontWeight:700}}>{u.name}</div><div style={{fontSize:'12px',color:'var(--muted)',fontFamily:'monospace',marginTop:'2px'}}>{u.username}</div></div>
           <span style={{...bdg(),background:rbg[u.role],color:rc[u.role]}}>{rl[u.role]||u.role}</span>
           <button onClick={()=>setDc(u.id)} style={{...btn('dan'),padding:'6px 12px',fontSize:'12px'}}>Hapus</button>
         </div>)}</div>}
@@ -855,36 +917,100 @@ function KelolaAkun({allUsers,onUsersChanged}){
 
 // ===== CACHE DATA (stale-while-revalidate) =====
 const CACHE_KEY='koperasi_cache_v1';
-const uid=(u)=>String((u&&(u.u||u.username))||'');   // backend login mengembalikan {u,name,role}
+const SESSION_KEY='koperasi_session';
+const uid=(u)=>String((u&&(u.u||u.username))||'');
+function readStoredSession(){
+  try{
+    const s=localStorage.getItem(SESSION_KEY);
+    if(!s)return null;
+    const parsed=JSON.parse(s);
+    if(parsed&&parsed.token&&parsed.user&&(Date.now()-parsed.ts<30*60*1000))return parsed;
+    localStorage.removeItem(SESSION_KEY);
+    clearCache();
+    return null;
+  }catch(e){return null;}
+}
 function readCache(user){try{if(!user)return null;const c=JSON.parse(localStorage.getItem(CACHE_KEY)||'null');if(c&&c.u&&c.u===uid(user)&&c.d&&Array.isArray(c.d.orders))return c.d;}catch(e){}return null;}
 function writeCache(user,d){try{localStorage.setItem(CACHE_KEY,JSON.stringify({u:uid(user),ts:Date.now(),d:{...d,users:Array.isArray(d.users)?d.users.map(({password,...x})=>x):d.users}}));}catch(e){}}
 function clearCache(){try{localStorage.removeItem(CACHE_KEY);}catch(e){}}
 
 // ===== MAIN APP =====
 function App(){
-  const[user,setUser]=useState(()=>{try{const s=localStorage.getItem('koperasi_session');if(s){const{user:u,ts}=JSON.parse(s);if(Date.now()-ts<30*60*1000)return u;localStorage.removeItem('koperasi_session');clearCache();}return null;}catch(e){return null;}});
-  const[view,setView]=useState(()=>{try{const s=localStorage.getItem('koperasi_session');if(s){const{user:u,ts}=JSON.parse(s);if(Date.now()-ts<30*60*1000)return navItems(u.role)[0]?.id||'dashboard';}}catch(e){}return'dashboard';});const[c0]=useState(()=>readCache(user)||{});const[orders,setOrders]=useState(c0.orders||[]);const[tugas,setTugas]=useState(c0.tugas||[]);const[pngrm,setPngrm]=useState(c0.pengiriman||[]);const[allUsers,setAllUsers]=useState(c0.users||[]);const[kerugian,setKerugian]=useState(c0.kerugian||[]);const[loading,setLoading]=useState(false);const[error,setError]=useState(null);const[sideOpen,setSideOpen]=useState(false);
-  useEffect(()=>{if(!user)return;const r=()=>{try{localStorage.setItem('koperasi_session',JSON.stringify({user,ts:Date.now()}))}catch(e){}};r();const ev=['click','keydown','scroll','touchstart'];ev.forEach(e=>window.addEventListener(e,r,{passive:true}));return()=>ev.forEach(e=>window.removeEventListener(e,r));},[user]);
+  const[initSess]=useState(()=>{const s=readStoredSession();if(s)setSessionToken(s.token);return s;});
+  const[user,setUser]=useState(()=>initSess?initSess.user:null);
+  const[authNotice,setAuthNotice]=useState('');
+  const[view,setView]=useState(()=>initSess?(navItems(initSess.user.role)[0]?.id||'dashboard'):'dashboard');
+  const[c0]=useState(()=>readCache(initSess?initSess.user:null)||{});
+  const[orders,setOrders]=useState(c0.orders||[]);
+  const[tugas,setTugas]=useState(c0.tugas||[]);
+  const[pngrm,setPngrm]=useState(c0.pengiriman||[]);
+  const[allUsers,setAllUsers]=useState(c0.users||[]);
+  const[kerugian,setKerugian]=useState(c0.kerugian||[]);
+  const[loading,setLoading]=useState(false);
+  const[error,setError]=useState(null);
+  const[sideOpen,setSideOpen]=useState(false);
+
+  const clearLocalSession=useCallback((msg)=>{
+    setSessionToken('');
+    try{localStorage.removeItem(SESSION_KEY);}catch(e){}
+    clearCache();
+    setUser(null);setOrders([]);setTugas([]);setPngrm([]);setAllUsers([]);setKerugian([]);setError(null);
+    if(msg)setAuthNotice(msg);
+  },[]);
+
+  useEffect(()=>{
+    setUnauthorizedHandler((msg)=>clearLocalSession(msg));
+    return()=>setUnauthorizedHandler(null);
+  },[clearLocalSession]);
+
+  useEffect(()=>{
+    if(!user)return;
+    const r=()=>{try{const tok=getSessionToken();if(tok)localStorage.setItem(SESSION_KEY,JSON.stringify({token:tok,user,ts:Date.now()}));}catch(e){}};
+    r();
+    const ev=['click','keydown','scroll','touchstart'];
+    ev.forEach(e=>window.addEventListener(e,r,{passive:true}));
+    return()=>ev.forEach(e=>window.removeEventListener(e,r));
+  },[user]);
+
   const stafBeli=allUsers.filter(x=>x.role==='staf_beli').map(x=>({id:x.username,nama:x.name}));
-  const loadAll=useCallback(async()=>{setLoading(true);setError(null);try{
-    let d=null;
-    try{const r=await api.get('getAll',{dari:cutoffStr()});if(r&&Array.isArray(r.orders))d=r;}catch(e){d=null;}
-    if(!d){
-      const o=await api.get('getOrders');if(!Array.isArray(o))throw new Error(o.error||'Gagal memuat order');
-      const safe=async(a)=>{try{const r=await api.get(a);return Array.isArray(r)?r:null;}catch(e){return null;}};
-      d={orders:o,tugas:await safe('getTugasBeli'),pengiriman:await safe('getPengiriman'),users:await safe('getUsers'),kerugian:await safe('getKerugian')};
-    }
-    setOrders(d.orders);if(Array.isArray(d.tugas))setTugas(d.tugas);if(Array.isArray(d.pengiriman))setPngrm(d.pengiriman);if(Array.isArray(d.users))setAllUsers(d.users);if(Array.isArray(d.kerugian))setKerugian(d.kerugian);
-    writeCache(user,d);
-  }catch(e){setError(errMsg(e));}setLoading(false);},[user]);
+  const loadAll=useCallback(async()=>{
+    if(!getSessionToken())return;
+    setLoading(true);setError(null);
+    try{
+      let d=null;
+      try{const r=await api.read('getAll',{dari:cutoffStr()});if(r&&r.unauthorized)return;if(r&&Array.isArray(r.orders))d=r;}catch(e){d=null;}
+      if(!d){
+        const o=await api.read('getOrders');
+        if(o&&o.unauthorized)return;
+        if(!Array.isArray(o))throw new Error((o&&o.error)||'Gagal memuat order');
+        const safe=async(a)=>{try{const r=await api.read(a);return Array.isArray(r)?r:null;}catch(e){return null;}};
+        d={orders:o,tugas:await safe('getTugasBeli'),pengiriman:await safe('getPengiriman'),users:await safe('getUsers'),kerugian:await safe('getKerugian')};
+      }
+      setOrders(d.orders);if(Array.isArray(d.tugas))setTugas(d.tugas);if(Array.isArray(d.pengiriman))setPngrm(d.pengiriman);if(Array.isArray(d.users))setAllUsers(d.users);if(Array.isArray(d.kerugian))setKerugian(d.kerugian);
+      writeCache(user,d);
+    }catch(e){setError(errMsg(e));}
+    setLoading(false);
+  },[user]);
   useEffect(()=>{if(user)loadAll();},[user,loadAll]);
-  const login=u=>{const c=readCache(u);if(c){setOrders(c.orders||[]);setTugas(c.tugas||[]);setPngrm(c.pengiriman||[]);setAllUsers(c.users||[]);setKerugian(c.kerugian||[]);}try{localStorage.setItem('koperasi_session',JSON.stringify({user:u,ts:Date.now()}))}catch(e){}setUser(u);setView(navItems(u.role)[0]?.id||'dashboard');};
-  const logout=()=>{localStorage.removeItem('koperasi_session');clearCache();setUser(null);setOrders([]);setTugas([]);setPngrm([]);setAllUsers([]);setKerugian([]);setError(null);};
+
+  const login=({token,user:u})=>{
+    setAuthNotice('');
+    setSessionToken(token);
+    const c=readCache(u);
+    if(c){setOrders(c.orders||[]);setTugas(c.tugas||[]);setPngrm(c.pengiriman||[]);setAllUsers(c.users||[]);setKerugian(c.kerugian||[]);}
+    try{localStorage.setItem(SESSION_KEY,JSON.stringify({token,user:u,ts:Date.now()}));}catch(e){}
+    setUser(u);
+    setView(navItems(u.role)[0]?.id||'dashboard');
+  };
+  const logout=()=>{
+    if(getSessionToken()){api.post({action:'logout'}).catch(()=>{});}
+    clearLocalSession('');
+  };
   const cancelOrder=(oid)=>{setOrders(p=>p.map(o=>o.id===oid?{...o,status:'cancelled'}:o));api.post({action:'updateOrderStatus',orderId:oid,status:'cancelled'});};
   const deleteOrder=(oid)=>{setOrders(p=>p.filter(o=>o.id!==oid));};
   const[editOrder,setEditOrder]=useState(null);
   const reorder=(o)=>{setEditOrder(o);setView('input_order');};
-  if(!user)return <Login onLogin={login}/>;
+  if(!user)return <Login onLogin={login} notice={authNotice}/>;
   const curLabel=navItems(user.role).find(i=>i.id===view)?.label||'';
   const renderView=()=>{
     switch(view){
@@ -897,7 +1023,7 @@ function App(){
       case 'tugas_beli':return <TugasBeli user={user} tugasBeli={tugas} allUsers={allUsers} orders={orders} onStatusChanged={(id,s)=>setTugas(p=>p.map(t=>t.id===id?{...t,status:s}:t))} onHargaSaved={(id,h)=>setTugas(p=>p.map(t=>t.id===id?{...t,harga_beli:h,status:'done'}:t))}/>;
       case 'pengiriman':return <PengirimanView user={user} orders={orders} pengiriman={pngrm} onKonfirmasi={pid=>setPngrm(p=>p.map(x=>x.id===pid?{...x,status:'delivered'}:x))}/>;
       case 'pengeluaran':return <Pengeluaran kerugian={kerugian} onKerugianAdded={k=>setKerugian(p=>[...p,k])} onKerugianDeleted={id=>setKerugian(p=>p.filter(k=>k.id!==id))}/>;
-      case 'kelola_akun':return <KelolaAkun allUsers={allUsers} onUsersChanged={setAllUsers}/>;
+      case 'kelola_akun':return <KelolaAkun allUsers={allUsers} onUsersChanged={setAllUsers} userRole={user.role}/>;
       default:return (user.role==='ceo'||user.role==='sekretaris') ? <Laporan orders={orders} kerugian={kerugian} onKerugianAdded={k=>setKerugian(p=>[...p,k])} onKerugianDeleted={id=>setKerugian(p=>p.filter(k=>k.id!==id))} userRole={user.role}/> : <Dashboard orders={orders} loading={loading} error={error} onRefresh={loadAll} onCancelOrder={cancelOrder} onDeleteOrder={deleteOrder} onReorder={reorder} userRole={user.role}/>;
     }
   };
