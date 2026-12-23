@@ -415,6 +415,90 @@ test('Pemindaian statis: tidak ada URL endpoint, sandi bawaan, panggilan api.get
   assert.ok(!/api\.get\s*\(/.test(html), 'index.html tidak boleh lagi memakai api.get()');
 });
 
+// 10. Tahap 5b: Penghubung faktur Koperasi -> Nota Draf AppGizi (tanpa harga_beli/margin) & Rekonsiliasi Bulanan
+test('Tahap 5b: kirimFakturKeAppGizi hanya kirim hargaJual (nol harga_beli/margin), cek RBAC, & rekonsiliasi selisih', () => {
+  const { sandbox, callPost } = makeEnv();
+  sandbox.inisialisasi();
+  sandbox.buatAdminAwal('adm_bridge', 'SandiBridge#1', 'Admin Bridge');
+  const admTok = callPost({ action: 'login', username: 'adm_bridge', password: 'SandiBridge#1' }).token;
+
+  // Buat akun staf_beli untuk uji penolakan RBAC bridge
+  callPost({ action: 'addUser', token: admTok, user: { id: 'u-sb-b', username: 'beli_b', password: 'SandiBeli#1', role: 'staf_beli', name: 'Staf Beli' } });
+  const sbTok = callPost({ action: 'login', username: 'beli_b', password: 'SandiBeli#1' }).token;
+
+  // Pasang mock PropertiesService & UrlFetchApp
+  const sentCalls = [];
+  sandbox.PropertiesService = {
+    getScriptProperties: () => ({
+      getProperty: (k) => (k === 'APPGIZI_API_URL' ? 'https://appgizi.contoh.local' : k === 'KOPERASI_BRIDGE_TOKEN' ? 'token-uji-bridge-minimal-24-karakter' : ''),
+    }),
+  };
+  sandbox.UrlFetchApp = {
+    fetch: (url, opts) => {
+      sentCalls.push({ url, opts });
+      if (url.includes('/nota-draf')) {
+        return {
+          getResponseCode: () => 201,
+          getContentText: () => JSON.stringify({ ok: true, status: 'DRAF' }),
+        };
+      }
+      return {
+        getResponseCode: () => 200,
+        getContentText: () =>
+          JSON.stringify({
+            notaList: [
+              { noNota: 'KOP-20261216-CPK2-001', dapur: { kode: 'CPK2' }, total: 650000, status: 'FINAL' },
+            ],
+          }),
+      };
+    },
+  };
+
+  // Buat order dengan harga_beli & harga_jual, lalu approve
+  const ord = {
+    id: 'ord-bridge-1',
+    dapur_id: 'cipaku2',
+    tanggal_order: '2026-12-15',
+    tanggal_kirim: '2026-12-16',
+    status: 'draft',
+    items: [{ nama: 'Beras Premium', qty: 50, satuan: 'kg', harga_jual: 14500, harga_beli: 12000 }],
+  };
+  assert.strictEqual(callPost({ action: 'addOrder', token: admTok, order: ord }).success, true);
+  assert.strictEqual(callPost({ action: 'approveOrder', token: admTok, orderId: 'ord-bridge-1' }).success, true);
+
+  // Staf beli ditolak mengirim faktur ke AppGizi
+  assert.strictEqual(
+    callPost({ action: 'kirimFakturKeAppGizi', token: sbTok, orderId: 'ord-bridge-1', periodeKode: '2026-31' }).forbidden,
+    true
+  );
+
+  // Admin kirim faktur -> sukses & payload 100% bebas harga_beli / margin
+  const sentRes = callPost({
+    action: 'kirimFakturKeAppGizi',
+    token: admTok,
+    orderId: 'ord-bridge-1',
+    periodeKode: '2026-31',
+  });
+  assert.strictEqual(sentRes.success, true);
+  assert.strictEqual(sentRes.noFaktur, 'KOP-20261216-CPK2-001');
+  assert.strictEqual(sentCalls.length, 1);
+  const rawPayload = sentCalls[0].opts.payload;
+  assert.ok(!/harga_beli|hargaBeli|margin/i.test(rawPayload), 'Payload keluar ke AppGizi dilarang mengandung harga_beli/margin');
+  const parsedOut = JSON.parse(rawPayload);
+  assert.strictEqual(parsedOut.dapurKode, 'CPK2');
+  assert.strictEqual(parsedOut.items[0].hargaJual, 14500);
+  assert.strictEqual(sentCalls[0].opts.headers.Authorization, 'Bearer token-uji-bridge-minimal-24-karakter');
+
+  // Uji rekonsiliasi bulanan: faktur KOP = 50 * 14.500 = 725.000 vs nota dapur = 650.000 -> selisih 75.000
+  const rekonRes = callPost({ action: 'getRekonsiliasiBulanan', token: admTok, bulan: '2026-12' });
+  assert.strictEqual(rekonRes.success, true);
+  assert.strictEqual(rekonRes.hasil.totalFakturKoperasi, 725000);
+  assert.strictEqual(rekonRes.hasil.totalNotaDapurFinal, 650000);
+  assert.strictEqual(rekonRes.hasil.selisihTotal, 75000);
+  assert.strictEqual(rekonRes.hasil.daftarSelisih.length, 1);
+  assert.strictEqual(rekonRes.hasil.daftarSelisih[0].status, 'SELISIH_NOMINAL');
+});
+
 if (!process.exitCode) {
   console.log(`\nSemua ${passed} pengujian keamanan & aturan data LULUS.`);
 }

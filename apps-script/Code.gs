@@ -537,6 +537,201 @@ function buildAllForRole_(me, dari) {
 }
 
 // =============================================
+// PENGHUBUNG FAKTUR KE APPGIZI & REKONSILIASI BULANAN (TAHAP 5b)
+// Aturan keras: buku Koperasi tetap terpisah. Payload ke AppGizi HANYA
+// mengirim harga_jual dan nomor faktur (harga_beli & margin dilarang keras).
+// =============================================
+const DAPUR_KODE_MAP_ = {
+  mekarsari: 'MKS',
+  mks: 'MKS',
+  cipaku2: 'CPK2',
+  cpk2: 'CPK2',
+  cipeujeuh2: 'CPJ2',
+  cpj2: 'CPJ2',
+  sukamukti: 'WGS',
+  wangisagara: 'WGS',
+  wgs: 'WGS',
+};
+
+function mapDapurKode_(dapurId) {
+  const k = String(dapurId || '').trim().toLowerCase();
+  return DAPUR_KODE_MAP_[k] || String(dapurId || '').trim().toUpperCase();
+}
+
+function formatNoFakturKoperasi_(dapurKode, tglIso, seq) {
+  const cleanDate = String(tglIso || '').replace(/[^0-9]/g, '').slice(0, 8) || '00000000';
+  const kode = String(dapurKode || 'SPPG').trim().toUpperCase();
+  const num = String(Math.max(1, parseInt(seq, 10) || 1)).padStart(3, '0');
+  return 'KOP-' + cleanDate + '-' + kode + '-' + num;
+}
+
+function ensureColumn_(sheet, colName) {
+  const lastCol = Math.max(1, sheet.getLastColumn());
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  let idx = headers.indexOf(colName);
+  if (idx === -1) {
+    idx = lastCol;
+    sheet.getRange(1, idx + 1).setValue(colName);
+  }
+  return idx;
+}
+
+/**
+ * Menyusun payload nota draf untuk POST /api/integrasi/koperasi/nota-draf di AppGizi.
+ * HANYA memuat hargaJual (tidak pernah menyertakan harga_beli ataupun margin).
+ */
+function buildAppGiziDraftPayload_(order, periodeKode, noFaktur) {
+  const dapurKode = mapDapurKode_(order.dapur_id);
+  const tglBelanja = tgl_(order.tanggal_kirim || order.tanggal_order);
+  const items = (order.items || [])
+    .filter(it => (Number(it.qty) || 0) > 0)
+    .map(it => ({
+      uraian: String(it.nama || it.nama_bahan || '').trim(),
+      bahanKode: it.bahan_kode ? String(it.bahan_kode).trim().toUpperCase() : null,
+      posBiayaKode: 'BB',
+      qty: Number(it.qty) || 0,
+      satuan: String(it.satuan || 'kg').trim(),
+      hargaJual: Math.round(Number(it.harga_jual) || 0),
+    }));
+  return {
+    noFaktur: String(noFaktur || '').trim(),
+    dapurKode: dapurKode,
+    periodeKode: String(periodeKode || '').trim(),
+    tglBelanja: tglBelanja,
+    pemasokKode: 'SUP-001',
+    jenis: 'RUTIN',
+    items: items,
+  };
+}
+
+function getAppGiziBridgeConfig_() {
+  const props = PropertiesService.getScriptProperties();
+  const baseUrl = String(props.getProperty('APPGIZI_API_URL') || '').trim().replace(/\/+$/, '');
+  const bridgeToken = String(props.getProperty('KOPERASI_BRIDGE_TOKEN') || '').trim();
+  return { baseUrl: baseUrl, bridgeToken: bridgeToken };
+}
+
+function extractBaseNoFaktur_(noNota) {
+  return String(noNota || '').trim().replace(/-K\d{2,}$/i, '').replace(/-\d{2}$/, '');
+}
+
+/**
+ * Membandingkan total faktur Koperasi (harga jual) per dapur terhadap nota dapur dari AppGizi.
+ */
+function reconcileKoperasiOrdersWithAppGizi_(orders, appGiziNotas, bulan) {
+  const map = {};
+  (orders || []).forEach(o => {
+    const status = String(o.status || '').toLowerCase();
+    if (status === 'cancelled' || status === 'rejected' || status === 'draft') return;
+    const tgl = tgl_(o.tanggal_kirim || o.tanggal_order);
+    if (bulan && tgl.slice(0, 7) !== bulan) return;
+    const dapurKode = mapDapurKode_(o.dapur_id);
+    const noFaktur = String(o.no_faktur || o.id || '').trim();
+    const totalJual = (o.items || []).reduce(
+      (s, it) => s + Math.round((Number(it.qty) || 0) * Math.round(Number(it.harga_jual) || 0)),
+      0
+    );
+    const key = dapurKode + '::' + noFaktur.toUpperCase();
+    if (!map[key]) {
+      map[key] = {
+        noFaktur: noFaktur,
+        dapurKode: dapurKode,
+        totalFakturKoperasi: 0,
+        totalNotaDapurFinal: 0,
+        totalNotaDapurDraf: 0,
+        hasKoperasi: false,
+        hasDapur: false,
+      };
+    }
+    map[key].totalFakturKoperasi += totalJual;
+    map[key].hasKoperasi = true;
+  });
+
+  (appGiziNotas || []).forEach(n => {
+    const dapurKode = mapDapurKode_(n.dapurKode || (n.dapur && n.dapur.kode) || '');
+    const exactNo = String(n.noNota || '').trim();
+    const baseNo = extractBaseNoFaktur_(exactNo);
+    const exactKey = dapurKode + '::' + exactNo.toUpperCase();
+    const baseKey = dapurKode + '::' + baseNo.toUpperCase();
+    const key = map[exactKey] ? exactKey : baseKey;
+    const chosenNo = map[exactKey] ? exactNo : baseNo;
+    if (!map[key]) {
+      map[key] = {
+        noFaktur: chosenNo,
+        dapurKode: dapurKode,
+        totalFakturKoperasi: 0,
+        totalNotaDapurFinal: 0,
+        totalNotaDapurDraf: 0,
+        hasKoperasi: false,
+        hasDapur: false,
+      };
+    }
+    if (String(n.status || '').toUpperCase() === 'DRAF') {
+      map[key].totalNotaDapurDraf += Math.round(Number(n.total) || 0);
+    } else {
+      map[key].totalNotaDapurFinal += Math.round(Number(n.total) || 0);
+    }
+    map[key].hasDapur = true;
+  });
+
+  const items = [];
+  const perDapurMap = {};
+  let totalFakturKoperasi = 0, totalNotaDapurFinal = 0, totalNotaDapurDraf = 0;
+
+  Object.keys(map).sort().forEach(key => {
+    const e = map[key];
+    const selisih = e.totalFakturKoperasi - e.totalNotaDapurFinal;
+    let status = 'COCOK';
+    if (e.hasKoperasi && !e.hasDapur) status = 'HANYA_DI_KOPERASI';
+    else if (!e.hasKoperasi && e.hasDapur) status = 'HANYA_DI_DAPUR';
+    else if (e.totalNotaDapurDraf > 0 && e.totalNotaDapurFinal === 0) status = 'BELUM_KONFIRMASI_DAPUR';
+    else if (selisih !== 0 || e.totalNotaDapurDraf > 0) status = 'SELISIH_NOMINAL';
+
+    items.push({
+      noFaktur: e.noFaktur,
+      dapurKode: e.dapurKode,
+      totalFakturKoperasi: e.totalFakturKoperasi,
+      totalNotaDapurFinal: e.totalNotaDapurFinal,
+      totalNotaDapurDraf: e.totalNotaDapurDraf,
+      selisih: selisih,
+      status: status,
+    });
+    totalFakturKoperasi += e.totalFakturKoperasi;
+    totalNotaDapurFinal += e.totalNotaDapurFinal;
+    totalNotaDapurDraf += e.totalNotaDapurDraf;
+
+    if (!perDapurMap[e.dapurKode]) {
+      perDapurMap[e.dapurKode] = {
+        dapurKode: e.dapurKode,
+        totalFakturKoperasi: 0,
+        totalNotaDapurFinal: 0,
+        totalNotaDapurDraf: 0,
+        selisih: 0,
+      };
+    }
+    perDapurMap[e.dapurKode].totalFakturKoperasi += e.totalFakturKoperasi;
+    perDapurMap[e.dapurKode].totalNotaDapurFinal += e.totalNotaDapurFinal;
+    perDapurMap[e.dapurKode].totalNotaDapurDraf += e.totalNotaDapurDraf;
+    perDapurMap[e.dapurKode].selisih =
+      perDapurMap[e.dapurKode].totalFakturKoperasi - perDapurMap[e.dapurKode].totalNotaDapurFinal;
+  });
+
+  const daftarSelisih = items.filter(i => i.status !== 'COCOK');
+  return {
+    bulan: bulan || '',
+    totalFakturKoperasi: totalFakturKoperasi,
+    totalNotaDapurFinal: totalNotaDapurFinal,
+    totalNotaDapurDraf: totalNotaDapurDraf,
+    selisihTotal: totalFakturKoperasi - totalNotaDapurFinal,
+    jumlahCocok: items.length - daftarSelisih.length,
+    jumlahSelisih: daftarSelisih.length,
+    perDapur: Object.keys(perDapurMap).sort().map(k => perDapurMap[k]),
+    items: items,
+    daftarSelisih: daftarSelisih,
+  };
+}
+
+// =============================================
 // GET HANDLER — tidak melayani login maupun data/token lewat URL
 // =============================================
 function doGet(e) {
@@ -947,6 +1142,123 @@ function doPost(e) {
         if (s) { const r = findRowIndex(s, 'id', data.kerugianId); if (r > 0) s.deleteRow(r); }
         clearCache_();
         return response({ success: true });
+      }
+
+      // ---- PENGHUBUNG FAKTUR -> APPGIZI & REKONSILIASI BULANAN (TAHAP 5b) ----
+      case 'kirimFakturKeAppGizi': {
+        const denied = requireRole_(me, ['admin', 'operator']);
+        if (denied) return denied;
+        const orderId = String(data.orderId || '').trim();
+        const periodeKode = String(data.periodeKode || '').trim();
+        if (!orderId || !periodeKode) {
+          return response({ success: false, error: 'orderId dan periodeKode wajib diisi.' });
+        }
+
+        const cfg = getAppGiziBridgeConfig_();
+        if (!cfg.baseUrl || !cfg.bridgeToken) {
+          return response({
+            success: false,
+            error: 'Script Properties APPGIZI_API_URL dan KOPERASI_BRIDGE_TOKEN belum diatur di Apps Script.',
+          });
+        }
+
+        const allOrders = buildOrders_();
+        const order = allOrders.find(o => String(o.id) === orderId);
+        if (!order) return response({ success: false, error: 'Order tidak ditemukan.' });
+        if (order.status !== 'approved' && order.status !== 'delivered') {
+          return response({
+            success: false,
+            error: 'Hanya order berstatus approved atau delivered yang dapat diterbitkan sebagai faktur ke dapur.',
+          });
+        }
+
+        const os = getSheet('orders');
+        ensureColumn_(os, 'no_faktur');
+        ensureColumn_(os, 'appgizi_synced_at');
+        const rowNum = findRowIndex(os, 'id', orderId);
+        if (rowNum <= 0) return response({ success: false, error: 'Baris order tidak ditemukan.' });
+
+        const dapurKode = mapDapurKode_(order.dapur_id);
+        const tglFaktur = tgl_(order.tanggal_kirim || order.tanggal_order);
+        let noFaktur = String(order.no_faktur || '').trim();
+        if (!noFaktur) {
+          const sameDayCount = allOrders.filter(
+            o => mapDapurKode_(o.dapur_id) === dapurKode && tgl_(o.tanggal_kirim || o.tanggal_order) === tglFaktur && o.no_faktur
+          ).length;
+          noFaktur = formatNoFakturKoperasi_(dapurKode, tglFaktur, sameDayCount + 1);
+        }
+
+        // Bangun payload HANYA harga jual (harga_beli & margin tidak pernah ikut)
+        const payload = buildAppGiziDraftPayload_(order, periodeKode, noFaktur);
+        if (!payload.items.length) {
+          return response({ success: false, error: 'Order tidak memiliki barang dengan qty > 0.' });
+        }
+
+        const res = UrlFetchApp.fetch(cfg.baseUrl + '/api/integrasi/koperasi/nota-draf', {
+          method: 'post',
+          contentType: 'application/json',
+          headers: { Authorization: 'Bearer ' + cfg.bridgeToken },
+          payload: JSON.stringify(payload),
+          muteHttpExceptions: true,
+        });
+        const code = res.getResponseCode();
+        let body = {};
+        try { body = JSON.parse(res.getContentText() || '{}'); } catch (e) {}
+        if (code < 200 || code >= 300) {
+          return response({
+            success: false,
+            error: 'AppGizi menolak faktur (HTTP ' + code + '): ' + (body.error || 'Kesalahan server'),
+          });
+        }
+
+        const syncedAt = new Date().toISOString();
+        updateCell(os, rowNum, 'no_faktur', noFaktur);
+        updateCell(os, rowNum, 'appgizi_synced_at', syncedAt);
+        clearCache_();
+        return response({
+          success: true,
+          noFaktur: noFaktur,
+          syncedAt: syncedAt,
+          appGizi: body,
+        });
+      }
+
+      case 'getRekonsiliasiBulanan': {
+        const denied = requireRole_(me, ['admin', 'operator', 'ceo', 'sekretaris']);
+        if (denied) return denied;
+        const bulan = String(data.bulan || '').trim() || fmtDate_(new Date()).slice(0, 7);
+        if (!/^\d{4}-\d{2}$/.test(bulan)) {
+          return response({ success: false, error: 'Format bulan harus YYYY-MM.' });
+        }
+        const cfg = getAppGiziBridgeConfig_();
+        if (!cfg.baseUrl || !cfg.bridgeToken) {
+          return response({
+            success: false,
+            error: 'Script Properties APPGIZI_API_URL dan KOPERASI_BRIDGE_TOKEN belum diatur.',
+          });
+        }
+
+        const res = UrlFetchApp.fetch(
+          cfg.baseUrl + '/api/integrasi/koperasi/rekonsiliasi?bulan=' + encodeURIComponent(bulan),
+          {
+            method: 'get',
+            headers: { Authorization: 'Bearer ' + cfg.bridgeToken },
+            muteHttpExceptions: true,
+          }
+        );
+        const code = res.getResponseCode();
+        let body = {};
+        try { body = JSON.parse(res.getContentText() || '{}'); } catch (e) {}
+        if (code < 200 || code >= 300) {
+          return response({
+            success: false,
+            error: 'Gagal mengambil data nota dapur dari AppGizi (HTTP ' + code + '): ' + (body.error || ''),
+          });
+        }
+
+        const orders = buildOrders_();
+        const hasil = reconcileKoperasiOrdersWithAppGizi_(orders, body.notaList || [], bulan);
+        return response({ success: true, hasil: hasil });
       }
       default:
         return response({ success: false, error: 'Action tidak dikenal: ' + action });

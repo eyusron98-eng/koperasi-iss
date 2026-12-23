@@ -98,11 +98,11 @@ function nextDay(s){try{const parts=String(s||'').split('-');if(parts.length!==3
 function fRp(n){if(!n||isNaN(n))return'Rp 0';return'Rp '+Math.round(n).toLocaleString('id-ID');}
 function parseRAB(t){const r=[];for(const l of t.trim().split('\n')){if(!l.trim())continue;const p=l.split('\t');if(p.length>=4){const nm=p[0].trim(),qt=parseFloat(p[1].replace(',','.'))||0,st=p[2].trim(),hj=parseInt(p[3].replace(/[^0-9]/g,''))||0;if(nm&&qt>0)r.push({nama:nm,qty:qt,satuan:st,harga_jual:hj,harga_beli:0});}}return r;}
 function navItems(role){
-  if(role==='admin')return[{id:'dashboard',label:'Dashboard',icon:'📊'},{id:'input_order',label:'Input Order',icon:'📝'},{id:'rekap_beli',label:'Rekap Beli',icon:'📋'},{id:'approval',label:'Approval',icon:'✅'},{id:'pengiriman',label:'Pengiriman',icon:'🚚'},{id:'surat_jalan',label:'Surat Jalan',icon:'📄'},{id:'laporan',label:'Laporan',icon:'📈'},{id:'kelola_akun',label:'Akun',icon:'👥'}];
-  if(role==='operator')return[{id:'dashboard',label:'Dashboard',icon:'📊'},{id:'input_order',label:'Input Order',icon:'📝'},{id:'rekap_beli',label:'Rekap Beli',icon:'📋'},{id:'pengiriman',label:'Pengiriman',icon:'🚚'},{id:'surat_jalan',label:'Surat Jalan',icon:'📄'},{id:'pengeluaran',label:'Pengeluaran',icon:'💸'},{id:'kelola_akun',label:'Akun',icon:'👥'}];
+  if(role==='admin')return[{id:'dashboard',label:'Dashboard',icon:'📊'},{id:'input_order',label:'Input Order',icon:'📝'},{id:'rekap_beli',label:'Rekap Beli',icon:'📋'},{id:'approval',label:'Approval',icon:'✅'},{id:'pengiriman',label:'Pengiriman',icon:'🚚'},{id:'surat_jalan',label:'Surat Jalan',icon:'📄'},{id:'laporan',label:'Laporan',icon:'📈'},{id:'rekonsiliasi',label:'Rekonsiliasi',icon:'⚖️'},{id:'kelola_akun',label:'Akun',icon:'👥'}];
+  if(role==='operator')return[{id:'dashboard',label:'Dashboard',icon:'📊'},{id:'input_order',label:'Input Order',icon:'📝'},{id:'rekap_beli',label:'Rekap Beli',icon:'📋'},{id:'pengiriman',label:'Pengiriman',icon:'🚚'},{id:'surat_jalan',label:'Surat Jalan',icon:'📄'},{id:'pengeluaran',label:'Pengeluaran',icon:'💸'},{id:'rekonsiliasi',label:'Rekonsiliasi',icon:'⚖️'},{id:'kelola_akun',label:'Akun',icon:'👥'}];
   if(role==='staf_beli')return[{id:'tugas_beli',label:'Tugas Beli',icon:'🛒'}];
   if(role==='staf_kirim')return[{id:'pengiriman',label:'Pengiriman',icon:'🚚'}];
-  if(role==='ceo'||role==='sekretaris')return[{id:'laporan',label:'Laporan',icon:'📈'}];
+  if(role==='ceo'||role==='sekretaris')return[{id:'laporan',label:'Laporan',icon:'📈'},{id:'rekonsiliasi',label:'Rekonsiliasi',icon:'⚖️'}];
   return[];
 }
 const _parseRes=async(res)=>{const t=(await res.text()).trim();if(t.charAt(0)==='<')throw new Error('HTML_RESPONSE');try{return JSON.parse(t);}catch(e){throw new Error('BAD_JSON');}};
@@ -1023,6 +1023,7 @@ function App(){
       case 'tugas_beli':return <TugasBeli user={user} tugasBeli={tugas} allUsers={allUsers} orders={orders} onStatusChanged={(id,s)=>setTugas(p=>p.map(t=>t.id===id?{...t,status:s}:t))} onHargaSaved={(id,h)=>setTugas(p=>p.map(t=>t.id===id?{...t,harga_beli:h,status:'done'}:t))}/>;
       case 'pengiriman':return <PengirimanView user={user} orders={orders} pengiriman={pngrm} onKonfirmasi={pid=>setPngrm(p=>p.map(x=>x.id===pid?{...x,status:'delivered'}:x))}/>;
       case 'pengeluaran':return <Pengeluaran kerugian={kerugian} onKerugianAdded={k=>setKerugian(p=>[...p,k])} onKerugianDeleted={id=>setKerugian(p=>p.filter(k=>k.id!==id))}/>;
+      case 'rekonsiliasi':return <RekonsiliasiPage orders={orders} userRole={user.role} onRefresh={loadAll}/>;
       case 'kelola_akun':return <KelolaAkun allUsers={allUsers} onUsersChanged={setAllUsers} userRole={user.role}/>;
       default:return (user.role==='ceo'||user.role==='sekretaris') ? <Laporan orders={orders} kerugian={kerugian} onKerugianAdded={k=>setKerugian(p=>[...p,k])} onKerugianDeleted={id=>setKerugian(p=>p.filter(k=>k.id!==id))} userRole={user.role}/> : <Dashboard orders={orders} loading={loading} error={error} onRefresh={loadAll} onCancelOrder={cancelOrder} onDeleteOrder={deleteOrder} onReorder={reorder} userRole={user.role}/>;
     }
@@ -1033,6 +1034,106 @@ function App(){
       <div style={{flex:1,display:'flex',flexDirection:'column',minWidth:0}}>
         <MobileTopBar user={user} onMenu={()=>setSideOpen(true)} title={curLabel}/>
         <main style={{flex:1,overflow:'auto',background:'var(--bg)',WebkitOverflowScrolling:'touch'}}>{renderView()}</main>
+      </div>
+    </div>
+  );
+}
+function RekonsiliasiPage({orders,userRole,onRefresh}){
+  const[periodeKode,setPeriodeKode]=useState('2026-31');
+  const[bulan,setBulan]=useState(todayStr().slice(0,7));
+  const[sendingId,setSendingId]=useState('');
+  const[loadingRekon,setLoadingRekon]=useState(false);
+  const[hasil,setHasil]=useState(null);
+  const[msg,setMsg]=useState('');
+  const canSend=userRole==='admin'||userRole==='operator';
+  const eligible=(orders||[]).filter(o=>o.status==='approved'||o.status==='delivered');
+  const kirimFaktur=async(orderId)=>{
+    if(!periodeKode.trim()){alert('Isi kode periode BGN terlebih dahulu (mis. 2026-31).');return;}
+    setSendingId(orderId);setMsg('');
+    try{
+      const r=await api.post({action:'kirimFakturKeAppGizi',orderId,periodeKode:periodeKode.trim()});
+      if(r&&r.success){setMsg('Faktur '+r.noFaktur+' terkirim sebagai Nota DRAF di AppGizi (hanya harga jual).');onRefresh();}
+      else alert((r&&r.error)||'Gagal mengirim faktur ke AppGizi');
+    }catch(e){alert(errMsg(e));}
+    setSendingId('');
+  };
+  const cekRekon=async()=>{
+    setLoadingRekon(true);setMsg('');
+    try{
+      const r=await api.read('getRekonsiliasiBulanan',{bulan});
+      if(r&&r.success){setHasil(r.hasil);}
+      else alert((r&&r.error)||'Gagal mengambil rekonsiliasi dari AppGizi');
+    }catch(e){alert(errMsg(e));}
+    setLoadingRekon(false);
+  };
+  return(
+    <div style={{padding:'20px',maxWidth:'1100px',margin:'0 auto'}}>
+      <div style={{marginBottom:'16px'}}>
+        <h2 style={{fontSize:'20px',fontWeight:800,margin:0}}>⚖️ Penghubung Faktur AppGizi &amp; Rekonsiliasi Bulanan</h2>
+        <p style={{fontSize:'13px',color:'var(--muted)',margin:'4px 0 0'}}>Buku Koperasi tetap terpisah. Hanya nomor faktur dan harga jual yang dikirim sebagai Nota DRAF ke dapur; harga beli &amp; margin tetap di sistem Koperasi.</p>
+      </div>
+      {msg&&<div style={{marginBottom:'14px',padding:'10px 14px',borderRadius:'10px',background:'#dcfce7',color:'#166534',fontSize:'13px',fontWeight:600}}>{msg}</div>}
+      {canSend&&(
+        <div className="card" style={{padding:'16px',marginBottom:'16px'}}>
+          <div style={{display:'flex',flexWrap:'wrap',justifyContent:'space-between',alignItems:'center',gap:'10px',marginBottom:'12px'}}>
+            <div style={{fontWeight:700,fontSize:'14px'}}>1. Terbitkan Faktur ke AppGizi (Nota Draf Dapur)</div>
+            <div style={{display:'flex',alignItems:'center',gap:'8px',fontSize:'12px'}}>
+              <span>Periode BGN:</span>
+              <input value={periodeKode} onChange={e=>setPeriodeKode(e.target.value)} placeholder="2026-31" style={{padding:'6px 10px',border:'1px solid var(--border)',borderRadius:'8px',width:'110px'}}/>
+            </div>
+          </div>
+          <div style={{overflowX:'auto'}}>
+            <table style={{width:'100%',borderCollapse:'collapse',fontSize:'12px'}}>
+              <thead><tr style={{borderBottom:'1px solid var(--border)',textAlign:'left',color:'var(--muted)'}}><th style={{padding:'8px'}}>Tanggal &amp; Dapur</th><th style={{padding:'8px'}}>No Faktur</th><th style={{padding:'8px',textAlign:'right'}}>Total Harga Jual</th><th style={{padding:'8px'}}>Status</th><th style={{padding:'8px',textAlign:'right'}}>Aksi</th></tr></thead>
+              <tbody>
+                {eligible.length===0?<tr><td colSpan={5} style={{padding:'16px',textAlign:'center',color:'var(--muted)'}}>Belum ada order approved/delivered.</td></tr>:eligible.slice(0,30).map(o=>{
+                  const d=DAPUR.find(x=>x.id===o.dapur_id);
+                  const tj=(o.items||[]).reduce((s,i)=>s+(Number(i.qty)||0)*(Number(i.harga_jual)||0),0);
+                  return(
+                    <tr key={o.id} style={{borderBottom:'1px solid var(--border)'}}>
+                      <td style={{padding:'8px'}}><b>{d?d.nama:o.dapur_id}</b> · {normDate(o.tanggal_kirim||o.tanggal_order)}</td>
+                      <td style={{padding:'8px',fontFamily:'monospace'}}>{o.no_faktur||'(belum terbit)'}</td>
+                      <td style={{padding:'8px',textAlign:'right',fontWeight:700}}>{fRp(tj)}</td>
+                      <td style={{padding:'8px'}}>{o.appgizi_synced_at?'Terkirim ke AppGizi':'Belum dikirim'}</td>
+                      <td style={{padding:'8px',textAlign:'right'}}>
+                        <button disabled={sendingId===o.id} onClick={()=>kirimFaktur(o.id)} style={{padding:'6px 12px',borderRadius:'8px',border:'none',background:'var(--blue)',color:'#fff',fontWeight:600,fontSize:'11px',cursor:'pointer'}}>
+                          {sendingId===o.id?'Mengirim...':(o.appgizi_synced_at?'Kirim Ulang (Aman)':'Kirim Faktur → Draf')}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+      <div className="card" style={{padding:'16px'}}>
+        <div style={{display:'flex',flexWrap:'wrap',justifyContent:'space-between',alignItems:'center',gap:'10px',marginBottom:'12px'}}>
+          <div style={{fontWeight:700,fontSize:'14px'}}>2. Laporan Rekonsiliasi Bulanan (Faktur Koperasi vs Nota Dapur AppGizi)</div>
+          <div style={{display:'flex',alignItems:'center',gap:'8px'}}>
+            <input type="month" value={bulan} onChange={e=>setBulan(e.target.value)} style={{padding:'6px 10px',border:'1px solid var(--border)',borderRadius:'8px',fontSize:'12px'}}/>
+            <button disabled={loadingRekon} onClick={cekRekon} style={{padding:'7px 14px',borderRadius:'8px',border:'none',background:'#0f5132',color:'#fff',fontWeight:700,fontSize:'12px',cursor:'pointer'}}>
+              {loadingRekon?'Mencocokkan...':'Cocokkan dengan AppGizi'}
+            </button>
+          </div>
+        </div>
+        {hasil&&(
+          <div>
+            <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(170px,1fr))',gap:'10px',marginBottom:'12px'}}>
+              <div style={{padding:'10px',border:'1px solid var(--border)',borderRadius:'10px'}}><div style={{fontSize:'11px',color:'var(--muted)'}}>Total Faktur Koperasi</div><div style={{fontWeight:800,fontSize:'15px'}}>{fRp(hasil.totalFakturKoperasi)}</div></div>
+              <div style={{padding:'10px',border:'1px solid var(--border)',borderRadius:'10px'}}><div style={{fontSize:'11px',color:'var(--muted)'}}>Total Nota Dapur (FINAL)</div><div style={{fontWeight:800,fontSize:'15px'}}>{fRp(hasil.totalNotaDapurFinal)}</div></div>
+              <div style={{padding:'10px',border:'1px solid var(--border)',borderRadius:'10px',background:hasil.selisihTotal!==0?'#fee2e2':'#dcfce7'}}><div style={{fontSize:'11px'}}>Selisih Total</div><div style={{fontWeight:800,fontSize:'15px'}}>{fRp(hasil.selisihTotal)}</div></div>
+              <div style={{padding:'10px',border:'1px solid var(--border)',borderRadius:'10px'}}><div style={{fontSize:'11px',color:'var(--muted)'}}>Status Faktur</div><div style={{fontWeight:800,fontSize:'14px'}}>{hasil.jumlahCocok} cocok · {hasil.jumlahSelisih} selisih</div></div>
+            </div>
+            {hasil.daftarSelisih&&hasil.daftarSelisih.length>0?(
+              <div style={{padding:'12px',borderRadius:'10px',background:'#fef2f2',border:'1px solid #fecaca',fontSize:'12px'}}>
+                <div style={{fontWeight:700,color:'#991b1b',marginBottom:'6px'}}>Daftar Selisih ({hasil.daftarSelisih.length}):</div>
+                {hasil.daftarSelisih.map(s=><div key={s.dapurKode+'-'+s.noFaktur} style={{marginBottom:'4px'}}><b>{s.dapurKode}</b> · <code>{s.noFaktur}</code> [{s.status}] — Koperasi: {fRp(s.totalFakturKoperasi)} | Dapur Final: {fRp(s.totalNotaDapurFinal)} | Selisih: <b>{fRp(s.selisih)}</b></div>)}
+              </div>
+            ):<div style={{padding:'12px',borderRadius:'10px',background:'#dcfce7',color:'#166534',fontSize:'12px',fontWeight:700}}>Semua faktur bulan {hasil.bulan} cocok 100% antara Koperasi ISS dan Nota Dapur!</div>}
+          </div>
+        )}
       </div>
     </div>
   );
